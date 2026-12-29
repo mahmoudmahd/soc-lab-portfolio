@@ -1,0 +1,31 @@
+// MFA fatigue detector. Azure Data Explorer, synthetic data, UTC.
+
+// (A) Users at or above 5 denied prompts in one hour
+// Observed: nadia.kamel 9, ahmed.hegazy 5
+let Threshold = 5;
+SigninLogs_Lab
+| where TimeGenerated between (datetime(2025-03-10T00:00:00Z) .. datetime(2025-03-16T23:59:59Z))
+| where ResultType == "500121"
+| summarize DeniedPrompts = count(),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated),
+            SourceIPs = make_set(IPAddress),
+            Countries = make_set(tostring(LocationDetails.countryOrRegion))
+    by UserPrincipalName, HourBin = bin(TimeGenerated, 1h)
+| where DeniedPrompts >= Threshold
+| order by DeniedPrompts desc
+
+// (B) Users below the threshold, with the spread between first and last prompt
+// Observed: ramy.fouad 3 (1 minute), mona.samir 1
+let Threshold = 5;
+SigninLogs_Lab
+| where TimeGenerated between (datetime(2025-03-10T00:00:00Z) .. datetime(2025-03-16T23:59:59Z))
+| where ResultType == "500121"
+| summarize DeniedPrompts = count(),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated),
+            SourceIPs = make_set(IPAddress)
+    by UserPrincipalName, HourBin = bin(TimeGenerated, 1h)
+| where DeniedPrompts < Threshold
+| extend SpreadMinutes = datetime_diff("minute", LastSeen, FirstSeen)
+| order by DeniedPrompts desc
