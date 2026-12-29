@@ -1,0 +1,50 @@
+// LogonLens key queries. Azure Data Explorer, synthetic data, UTC.
+
+// Q04 Fail-then-success on Windows
+// Observed: 1 row, a.mansour / WS-FIN-07 / 8 failures / success 10:05:00 from 192.0.2.55
+let WindowStart = datetime(2026-03-17T00:00:00Z);
+let WindowEnd = datetime(2026-03-18T00:00:00Z);
+let MinFailures = 3;
+let Failures = SecurityEvent
+    | where TimeGenerated >= WindowStart and TimeGenerated < WindowEnd
+    | where EventID == 4625
+    | project TimeGenerated, Account = tolower(TargetUserName), Host = toupper(Computer), IpAddress
+    | summarize FailedLogons = count(), FirstFailureUTC = min(TimeGenerated), LastFailureUTC = max(TimeGenerated),
+                FailureIps = make_set(IpAddress) by Account, Host
+    | where FailedLogons >= MinFailures;
+let Successes = SecurityEvent
+    | where TimeGenerated >= WindowStart and TimeGenerated < WindowEnd
+    | where EventID == 4624
+    | project SuccessUTC = TimeGenerated, Account = tolower(TargetUserName), Host = toupper(Computer), SuccessIp = IpAddress, LogonType;
+Failures
+| join kind=inner Successes on Account, Host
+| where SuccessUTC > LastFailureUTC
+| summarize FirstSuccessAfterFailuresUTC = min(SuccessUTC), SuccessIp = take_any(SuccessIp), LogonType = take_any(LogonType)
+          by Account, Host, FailedLogons, FirstFailureUTC, LastFailureUTC, FailureIps = tostring(FailureIps)
+
+// Q08 Logon-to-outbound correlation (a lead, not a verdict)
+// Observed: 1 row, WS-FIN-07 to 203.0.113.99:4444, 6 flows, 630 MB, first flow 7 minutes after the logon
+let WindowStart = datetime(2026-03-17T00:00:00Z);
+let WindowEnd = datetime(2026-03-18T00:00:00Z);
+let MinFailures = 3;
+let LookAhead = 2h;
+let SuspiciousLogons = SecurityEvent
+    | where TimeGenerated >= WindowStart and TimeGenerated < WindowEnd
+    | where EventID in (4624, 4625)
+    | project TimeGenerated, EventID, Account = tolower(TargetUserName), HostKey = tolower(Computer), LogonIp = IpAddress
+    | summarize FailedLogons = countif(EventID == 4625), LastFailureUTC = maxif(TimeGenerated, EventID == 4625),
+                SuccessTimes = make_list_if(TimeGenerated, EventID == 4624), LogonIp = take_any(LogonIp) by Account, HostKey
+    | where FailedLogons >= MinFailures
+    | mv-expand SuccessUTC = SuccessTimes to typeof(datetime)
+    | where SuccessUTC > LastFailureUTC
+    | summarize LogonUTC = min(SuccessUTC) by Account, HostKey, LogonIp, FailedLogons;
+let Outbound = OutboundTraffic
+    | where TimeGenerated >= WindowStart and TimeGenerated < WindowEnd
+    | project FlowUTC = TimeGenerated, HostKey = tolower(SourceHost), DestinationIp, DestinationPort, BytesSent, Connections;
+SuspiciousLogons
+| join kind=inner Outbound on HostKey
+| where FlowUTC > LogonUTC and FlowUTC <= LogonUTC + LookAhead
+| summarize Flows = count(), FirstFlowUTC = min(FlowUTC), LastFlowUTC = max(FlowUTC),
+            TotalBytes = sum(BytesSent), Connections = sum(Connections)
+          by Account, Host = toupper(HostKey), LogonIp, LogonUTC, FailedLogons, Destination = strcat(DestinationIp, ":", DestinationPort)
+| extend TotalMB = round(TotalBytes / 1048576.0, 2), MinutesAfterLogon = datetime_diff('minute', FirstFlowUTC, LogonUTC)
